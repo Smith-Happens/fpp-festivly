@@ -6,6 +6,7 @@ FPP runs this as `callbacks --list` and as
 `--sync` sends the current player status on demand from the settings page.
 """
 
+import fcntl
 import hashlib
 import hmac
 import json
@@ -37,6 +38,7 @@ def _default_handoff_lock():
 
 
 HANDOFF_LOCK = os.environ.get("FESTIVLY_HANDOFF_LOCK", _default_handoff_lock())
+EVENT_LOCK = os.environ.get("FESTIVLY_EVENT_LOCK", HANDOFF_LOCK + ".event")
 
 
 def load_config():
@@ -484,10 +486,60 @@ def parse_invocation(argv):
     return kind, parsed
 
 
+def run_in_background(argv):
+    """FPP waits for this script at every song change, and its own API can't
+    answer while it waits. Hand the event to a separate process and return, so
+    there's no silence between songs."""
+    env = os.environ.copy()
+    env["FESTIVLY_EVENT_AT"] = repr(time.time())
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__)] + list(argv),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        env=env,
+    )
+
+
+def newest_event(happened_at):
+    """One event at a time, newest wins: a late "stopped" must not follow the
+    next song's "playing". Returns the held lock, or None for a stale event."""
+    try:
+        os.makedirs(os.path.dirname(EVENT_LOCK), exist_ok=True)
+        handle = open(EVENT_LOCK, "a+", encoding="utf-8")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+    except OSError:
+        return True  # can't lock: reporting out of order beats not reporting
+    handle.seek(0)
+    try:
+        last = float(handle.read() or 0)
+    except ValueError:
+        last = 0
+    if happened_at < last <= time.time():
+        handle.close()
+        return None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(repr(happened_at))
+    handle.flush()
+    return handle
+
+
 def main(argv):
     if "--list" in argv:
         print("playlist,media")
         return 0
+
+    if "--type" in argv:
+        happened_at = os.environ.get("FESTIVLY_EVENT_AT")
+        if not happened_at:
+            run_in_background(argv)
+            return 0
+        lock = newest_event(float(happened_at))  # held until this process exits
+        if lock is None:
+            return 0
 
     config = load_config()
     if config is None:
