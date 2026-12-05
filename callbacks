@@ -258,7 +258,26 @@ def playlist_names():
     return found
 
 
-def collect_playlist():
+def ignored(config, *names):
+    """Playlists, sequences and media the owner asked us to leave alone, such
+    as an announcement that plays before a requested song. Reporting one as a
+    song would make Festivly think the request was missed and play it again."""
+    prefix = str((config or {}).get("ignorePrefix") or "").strip().lower()
+    if not prefix:
+        return False
+    return any(
+        isinstance(name, str)
+        and name.replace("\\", "/").split("/")[-1].strip().lower().startswith(prefix)
+        for name in names
+    )
+
+
+def playing_ignored(config, live):
+    live = live if isinstance(live, dict) else {}
+    return ignored(config, live.get("current_sequence"), live.get("current_song"))
+
+
+def collect_playlist(config=None):
     songs = []
     locations = {}
     # Prefer the running playlist: a sequence can also sit in single-song
@@ -269,6 +288,8 @@ def collect_playlist():
     if running in names:
         names = [running] + [n for n in names if n != running]
     for name in names:
+        if ignored(config, name):
+            continue
         quoted = urllib.parse.quote(name, safe="")
         data = fetch_json("http://127.0.0.1/api/playlist/" + quoted)
         entries = data.get("mainPlaylist") if isinstance(data, dict) else None
@@ -280,7 +301,7 @@ def collect_playlist():
         lead_in = data.get("leadIn") if isinstance(data.get("leadIn"), list) else []
         for index, entry in enumerate(entries, start=len(lead_in) + 1):
             sequence = entry_sequence(entry)
-            if not sequence or sequence in locations:
+            if not sequence or sequence in locations or ignored(config, sequence):
                 continue
             title = pretty_song(sequence) or sequence
             songs.append({"sequenceName": sequence, "title": title})
@@ -398,7 +419,7 @@ def consider_claim(config, live, locations):
 
 
 def poll_requests(config, live):
-    songs, locations = collect_playlist()
+    songs, locations = collect_playlist(config)
     sync_library(config, songs)
     consider_claim(config, live, locations)
 
@@ -416,12 +437,12 @@ def run_handoff(config):
     name = str(live.get("status_name") or "").lower()
     playing = name in ("playing", "paused")
     remaining = read_seconds_remaining(live)
-    if not playing:
+    if not playing or playing_ignored(config, live):
         return 0
     # A long timer means a new sequence started. The next poll will arm again.
     if remaining is not None and remaining > HANDOFF_LEAD_SECONDS + 3:
         return 0
-    _songs, locations = collect_playlist()
+    _songs, locations = collect_playlist(config)
     claim_and_insert(config, locations)
     raw = live.get("current_sequence") or live.get("current_song")
     sequence_name = raw if isinstance(raw, str) and raw.strip() else None
@@ -515,6 +536,9 @@ def main(argv):
         artist = None
     else:
         send_status = False
+
+    if status == "playing" and (ignored(config, sequence_name) or playing_ignored(config, live)):
+        return 0
 
     try:
         if send_status:
